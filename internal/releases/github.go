@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -25,14 +27,24 @@ type Release struct {
 
 // FetchCalendarReleases returns AKS releases whose tag matches YYYY-MM-DD.
 func FetchCalendarReleases(ctx context.Context) ([]Release, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releasesAPI, nil)
+	return fetchCalendarReleases(ctx, http.DefaultClient, releasesAPI)
+}
+
+func fetchCalendarReleases(ctx context.Context, client *http.Client, apiURL string) ([]Release, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "ak9s-tui")
+	if token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -42,6 +54,10 @@ func FetchCalendarReleases(ctx context.Context) ([]Release, error) {
 		return nil, fmt.Errorf("github releases: HTTP %d", resp.StatusCode)
 	}
 
+	return decodeCalendarReleases(resp.Body)
+}
+
+func decodeCalendarReleases(r io.Reader) ([]Release, error) {
 	var raw []struct {
 		TagName     string    `json:"tag_name"`
 		Name        string    `json:"name"`
@@ -49,21 +65,21 @@ func FetchCalendarReleases(ctx context.Context) ([]Release, error) {
 		HTMLURL     string    `json:"html_url"`
 		PublishedAt time.Time `json:"published_at"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(r).Decode(&raw); err != nil {
 		return nil, err
 	}
 
 	var out []Release
-	for _, r := range raw {
-		if !calendarTag.MatchString(r.TagName) {
+	for _, item := range raw {
+		if !calendarTag.MatchString(item.TagName) {
 			continue
 		}
 		out = append(out, Release{
-			TagName:     r.TagName,
-			Name:        strings.TrimSpace(r.Name),
-			PublishedAt: r.PublishedAt,
-			Body:        normalizeBody(r.Body),
-			HTMLURL:     r.HTMLURL,
+			TagName:     item.TagName,
+			Name:        strings.TrimSpace(item.Name),
+			PublishedAt: item.PublishedAt,
+			Body:        normalizeBody(item.Body),
+			HTMLURL:     item.HTMLURL,
 		})
 	}
 	if len(out) == 0 {

@@ -66,6 +66,8 @@ jobs:
         run: go build ./...
 
       - name: Test
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: go test ./...
 
       - name: Lint

@@ -57,6 +57,8 @@ jobs:
           cache: false
 
       - name: Test
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: go test ./...
 
       - name: Build and package
