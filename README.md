@@ -31,7 +31,7 @@ A k9s-like TUI tool for managing Azure Kubernetes Service (AKS) clusters.
 
 ### Prebuilt binaries (GitHub Releases)
 
-Tagged releases publish archives for **linux** (amd64, arm64), **macOS** (Intel and Apple Silicon), and **Windows** (amd64).
+Tagged releases publish archives for **linux** (amd64, arm64), **macOS** (Intel and Apple Silicon), and **Windows** (amd64 and ARM64).
 
 1. Open [Releases](https://github.com/hebo4096/ak9s/releases) and download the archive for your OS/architecture (for example `ak9s_v0.1.0_darwin_arm64.tar.gz`).
 2. Extract the binary and move it somewhere on your `PATH`.
