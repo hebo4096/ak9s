@@ -39,6 +39,23 @@ func (c *Client) GetCluster(ctx context.Context, sub Subscription, resourceGroup
 		cluster.NodeProvisioningMode = mode
 	}
 
+	for i := range cluster.NodePools {
+		pool := &cluster.NodePools[i]
+		if up, err := c.GetAgentPoolUpgradeProfile(ctx, sub.ID, resourceGroup, clusterName, pool.Name); err == nil {
+			pool.Upgrade = up
+		}
+		needsVMREST := pool.Type == "VirtualMachines" || (pool.VMSize == "" && pool.Count == 0)
+		if needsVMREST {
+			if rest, err := c.GetAgentPoolREST(ctx, sub.ID, resourceGroup, clusterName, pool.Name); err == nil {
+				if pool.Type == "" {
+					pool.Type = rest.Type
+				}
+				pool.ManualVMCounts = rest.ManualVMCounts
+				pool.StatusVMCounts = rest.StatusVMCounts
+			}
+		}
+	}
+
 	return cluster, nil
 }
 

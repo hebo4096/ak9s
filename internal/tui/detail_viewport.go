@@ -53,12 +53,25 @@ func pickMaxLogicalLines(lines []string, scroll, width, visualBudget int) int {
 	return 1
 }
 
+func (m Model) detailScrollBudget(header string) int {
+	budget := m.detailContentBudget(header)
+	if m.detail != nil {
+		w := m.terminalWidth()
+		tabs := m.detail.renderTabBar(w)
+		budget -= countVisualLines(tabs, w)
+	}
+	if budget < 1 {
+		return 1
+	}
+	return budget
+}
+
 func (m Model) clusterDetailMaxLines(lines []string, scroll int) int {
 	if m.detail == nil {
 		return 1
 	}
 	header := m.renderHeader()
-	budget := m.detailContentBudget(header)
+	budget := m.detailScrollBudget(header)
 	return pickMaxLogicalLines(lines, scroll, m.terminalWidth(), budget)
 }
 
@@ -91,7 +104,7 @@ func (m Model) clusterDetailScrollStep(delta int) Model {
 	w := m.terminalWidth()
 	lines := m.detail.buildLines(w)
 	header := m.renderHeader()
-	budget := m.detailContentBudget(header)
+	budget := m.detailScrollBudget(header)
 	if delta < 0 {
 		m.detail.up()
 	} else {

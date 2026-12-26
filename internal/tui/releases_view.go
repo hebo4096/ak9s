@@ -38,7 +38,7 @@ func (v *releasesView) render(width int) string {
 	if len(v.items) == 0 {
 		b.WriteString(statusStyle.Render("  No releases loaded."))
 		b.WriteString("\n")
-		b.WriteString(helpStyle.Render("tab: clusters | r: refresh | q: quit"))
+		b.WriteString(helpStyle.Render(helpSwitchTab + " | r: refresh | q: quit"))
 		return b.String()
 	}
 
@@ -81,7 +81,7 @@ func (v *releasesView) render(width int) string {
 	status := fmt.Sprintf(" %d releases | %d/%d", len(v.items), v.cursor+1, len(v.items))
 	b.WriteString(statusStyle.Render(status))
 	b.WriteString("\n")
-	b.WriteString(helpStyle.Render("tab: clusters | enter: open release | ↑/k ↓/j: select | r: refresh | q: quit"))
+	b.WriteString(helpStyle.Render(helpSwitchTab + " | enter: open release | ↑/k ↓/j: select | r: refresh | q: quit"))
 	return b.String()
 }
 

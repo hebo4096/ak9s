@@ -137,7 +137,7 @@ func TestCommandModeCtrlCRendersListView(t *testing.T) {
 		t.Fatalf("expected list after ctrl+c, got %v", m3.state)
 	}
 	plain := ansiRegex.ReplaceAllString(m3.View(), "")
-	if !strings.Contains(plain, "tab: releases") || strings.Contains(plain, "tab: complete") {
+	if !strings.Contains(plain, helpSwitchTab) || strings.Contains(plain, "tab: complete") {
 		t.Fatalf("expected cluster list footer in view after cancel, tail: %q", plain[len(plain)-200:])
 	}
 }
