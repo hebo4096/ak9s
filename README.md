@@ -29,6 +29,28 @@ A k9s-like TUI tool for managing Azure Kubernetes Service (AKS) clusters.
 
 ## Installation
 
+### Prebuilt binaries (GitHub Releases)
+
+Tagged releases publish archives for **linux** (amd64, arm64), **macOS** (Intel and Apple Silicon), and **Windows** (amd64).
+
+1. Open [Releases](https://github.com/hebo4096/ak9s/releases) and download the archive for your OS/architecture (for example `ak9s_v0.1.0_darwin_arm64.tar.gz`).
+2. Extract the binary and move it somewhere on your `PATH`.
+
+```sh
+# macOS / Linux example (adjust version and archive name)
+VERSION=v0.1.0
+ARCH="$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')"
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+curl -fsSL -o ak9s.tgz "https://github.com/hebo4096/ak9s/releases/download/${VERSION}/ak9s_${VERSION}_${OS}_${ARCH}.tar.gz"
+tar -xzf ak9s.tgz
+chmod +x ak9s
+sudo mv ak9s /usr/local/bin/
+```
+
+`checksums.txt` on each release lists SHA-256 hashes for verification.
+
+Maintainers: push a semver tag to `main` to trigger the release workflow (for example `git tag v0.1.0 && git push origin v0.1.0`).
+
 ### From source (go install)
 
 ```sh
