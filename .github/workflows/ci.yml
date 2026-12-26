@@ -1,3 +1,15 @@
+# Main CI: format, build, test, lint, and go.mod hygiene.
+#
+# Third-party Actions follow supply-chain hardening (8 practices):
+#   1. Pin every `uses:` to a full commit SHA (version in comment).
+#   2. Set workflow/job `permissions` to the minimum required (here: contents: read).
+#   3. Disable checkout credential persistence (`persist-credentials: false`).
+#   4. Pin tools installed by Actions (golangci-lint version below; Go from go.mod).
+#   5. Avoid expression injection: do not splice `${{ }}` into `run:` scripts.
+#   6. Audit workflows with zizmor (workflow-security-lint.yml).
+#   7. Let Dependabot propose Action/module bumps with a cooldown (.github/dependabot.yml).
+#   8. Use concurrency groups so superseded runs cancel cleanly.
+
 name: CI
 
 on:
@@ -9,25 +21,54 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOLANGCI_LINT_VERSION: v2.11.4
+
 jobs:
   ci:
+    name: format · test · build · lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.4.0
         with:
           go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting (gofmt)
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-formatted:"
+            printf '%s\n' "$unformatted"
+            echo "Run: go fmt ./..."
+            exit 1
+          fi
 
       - name: Check go mod tidy
         run: |
+          set -euo pipefail
           go mod tidy
           git diff --exit-code go.mod go.sum
 
       - name: Build
         run: go build ./...
 
+      - name: Test
+        run: go test ./...
+
       - name: Lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7.0.0
         with:
-          version: v2.11.4
+          version: ${{ env.GOLANGCI_LINT_VERSION }}

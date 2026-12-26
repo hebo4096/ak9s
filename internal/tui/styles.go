@@ -9,7 +9,7 @@ var (
 	errorColor     = lipgloss.Color("#FF6B6B")
 	mutedColor     = lipgloss.Color("#626262")
 	highlightColor = lipgloss.Color("#FFFFFF")
-	selectedBg = lipgloss.Color("#3D3D5C")
+	selectedBg     = lipgloss.Color("#3D3D5C")
 
 	// Logo (no background)
 	logoStyle = lipgloss.NewStyle().
@@ -38,8 +38,7 @@ var (
 			MarginBottom(1)
 
 	labelStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#AAAAAA")).
-			Width(22)
+			Foreground(lipgloss.Color("#AAAAAA"))
 
 	valueStyle = lipgloss.NewStyle().
 			Foreground(highlightColor)
@@ -74,5 +73,3 @@ var (
 			Foreground(lipgloss.Color("#FFD700")).
 			Bold(true)
 )
-
-

@@ -10,8 +10,8 @@ import (
 
 type listView struct {
 	clusters []azure.Cluster
-	cursor int
-	height int
+	cursor   int
+	height   int
 	page     int
 	perPage  int
 }
@@ -82,6 +82,9 @@ func (l *listView) selected() *azure.Cluster {
 }
 
 func (l *listView) renderBody(width int) string {
+	if width <= 0 {
+		width = 120
+	}
 	var b strings.Builder
 
 	if len(l.clusters) == 0 {
@@ -175,7 +178,7 @@ func (l *listView) renderBody(width int) string {
 	b.WriteString("\n")
 
 	// Help
-	b.WriteString(helpStyle.Render("↑/k: up | ↓/j: down | p/P: page | enter: details | /help: usage | r: refresh | q: quit"))
+	b.WriteString(helpStyle.Render("tab: releases | ↑/k: up | ↓/j: down | p/P: page | enter: details | /help: usage | r: refresh | q: quit"))
 
 	return b.String()
 }
