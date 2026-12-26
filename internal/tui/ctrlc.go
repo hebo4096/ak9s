@@ -63,6 +63,10 @@ func (m Model) cancelCommandMode() (Model, tea.Cmd) {
 }
 
 func (m Model) handleCtrlC(_ tea.KeyMsg) (Model, tea.Cmd) {
+	if m.regionPicker.active {
+		m.regionPicker.close()
+		return m, nil
+	}
 	if m.state == viewCommand {
 		return m.cancelCommandMode()
 	}

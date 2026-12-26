@@ -30,6 +30,7 @@ type listTab int
 const (
 	tabClusters listTab = iota
 	tabReleases
+	tabAvailableVersions
 )
 
 // Messages
@@ -76,35 +77,51 @@ type releasesLoadedMsg struct {
 	err   error
 }
 
+type versionsLoadedMsg struct {
+	data versionTabData
+	err  error
+}
+
+type operationsLoadedMsg struct {
+	entries []azure.ClusterOperationLogEntry
+	err     error
+}
+
 // Model is the main TUI model.
 type Model struct {
-	client          *azure.Client
-	state           viewState
-	list            listView
-	detail          *detailView
-	releaseDetail   *releaseDetailView
-	loading         bool
-	err             error
-	width           int
-	height          int
-	commandBuf      string
-	statusMsg       string
-	logs            []string
-	runningOps      int
-	userInfo        azure.UserInfo
-	subscriptions   []azure.Subscription
-	completions     []string
-	completionIdx   int
-	confirmMsg      string
-	pendingAction   func() (Model, tea.Cmd)
-	selectedSub     string
-	subCursor       int
-	showHelp        bool
-	listTab         listTab
-	releases        releasesView
-	releasesLoading bool
-	releasesErr     error
-	hasNewReleases  bool
+	client           *azure.Client
+	state            viewState
+	list             listView
+	detail           *detailView
+	releaseDetail    *releaseDetailView
+	loading          bool
+	err              error
+	width            int
+	height           int
+	commandBuf       string
+	statusMsg        string
+	logs             []string
+	runningOps       int
+	userInfo         azure.UserInfo
+	subscriptions    []azure.Subscription
+	completions      []string
+	completionIdx    int
+	confirmMsg       string
+	pendingAction    func() (Model, tea.Cmd)
+	selectedSub      string
+	subCursor        int
+	showHelp         bool
+	listTab          listTab
+	releases         releasesView
+	releasesLoading  bool
+	releasesErr      error
+	hasNewReleases   bool
+	versions         availableVersionsView
+	versionsLoading  bool
+	versionsErr      error
+	versionsLocation string
+	versionsSub      string
+	regionPicker     regionPicker
 }
 
 // New creates a new TUI model.
@@ -193,9 +210,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case clusterDetailLoadedMsg:
 		if m.detail != nil {
+			key := msg.cluster.Name + "/" + msg.cluster.ResourceGroup
+			expect := m.detail.cluster.Name + "/" + m.detail.cluster.ResourceGroup
+			if key != expect {
+				return m, nil
+			}
+			prevTab := m.detail.tab
 			m.detail.loadingDetail = false
 			m.detail.detailErr = ""
 			m.detail.cluster = msg.cluster
+			m.detail.tab = prevTab
+			m.detail.clampTab()
+			m.detail.opsEntries = nil
+			m.detail.opsErr = ""
+			m.detail.opsFetched = false
 			if m.detail.search.query != "" {
 				m.detail.search.reapply(m.detail.buildLines(m.width))
 				m.detail.search.scrollToMatch(&m.detail.scroll, m.detailScrollViewportLines())
@@ -208,6 +236,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.detail.loadingDetail = false
 			m.detail.detailErr = msg.err.Error()
 		}
+		return m, nil
+
+	case operationsLoadedMsg:
+		if m.detail != nil {
+			m.detail.opsLoading = false
+			m.detail.opsFetched = true
+			if msg.err != nil {
+				m.detail.opsErr = msg.err.Error()
+				return m, nil
+			}
+			m.detail.opsErr = ""
+			m.detail.opsEntries = msg.entries
+		}
+		return m, nil
+
+	case versionsLoadedMsg:
+		m.versionsLoading = false
+		if msg.err != nil {
+			m.versionsErr = msg.err
+			return m, nil
+		}
+		m.versionsErr = nil
+		m.versions.data = msg.data
 		return m, nil
 
 	case releasesLoadedMsg:
@@ -350,6 +401,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleCommandKey(msg)
 	}
 
+	if m.regionPicker.active {
+		if msg.String() == "tab" && m.state == viewList {
+			m.regionPicker.close()
+			return m.toggleListTab()
+		}
+		return m.handleRegionPickerKey(msg)
+	}
+
 	if m.state == viewDetail && m.detail != nil && m.detail.search.inputActive {
 		lines := m.detail.buildLines(m.terminalWidth())
 		maxLines := m.clusterDetailMaxLines(lines, m.detail.scroll)
@@ -376,6 +435,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if m.state == viewReleaseDetail && m.releaseDetail != nil {
 			m.releaseDetail.search.begin(false)
+			return m, nil
+		}
+		if m.state == viewList && m.listTab == tabAvailableVersions {
+			m.openVersionsRegionPicker()
 			return m, nil
 		}
 		if m.state == viewList && m.listTab == tabClusters {
@@ -413,6 +476,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.state == viewList {
 			return m.toggleListTab()
 		}
+		if m.state == viewDetail && m.detail != nil {
+			m.detail.cycleTab(1)
+			return m, nil
+		}
 		return m, nil
 
 	case "n":
@@ -442,9 +509,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "up", "k":
 		switch m.state {
 		case viewList:
-			if m.listTab == tabReleases {
+			switch m.listTab {
+			case tabReleases:
 				m.releases.up()
-			} else {
+			case tabAvailableVersions:
+				m.versions.up()
+			default:
 				m.list.up()
 			}
 		case viewDetail:
@@ -456,9 +526,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		switch m.state {
 		case viewList:
-			if m.listTab == tabReleases {
+			switch m.listTab {
+			case tabReleases:
 				m.releases.down()
-			} else {
+			case tabAvailableVersions:
+				m.versions.down()
+			default:
 				m.list.down()
 			}
 		case viewDetail:
@@ -505,16 +578,36 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "r":
 		if m.state == viewList {
-			if m.listTab == tabReleases {
+			switch m.listTab {
+			case tabReleases:
 				m.releasesLoading = true
 				m.releasesErr = nil
 				return m, m.loadReleases()
+			case tabAvailableVersions:
+				loc, sub := m.versionsQueryContext()
+				if loc == "" {
+					m.openVersionsRegionPicker()
+					return m, nil
+				}
+				if sub == "" {
+					m.versionsErr = fmt.Errorf("no subscription selected")
+					return m, nil
+				}
+				m.versionsLoading = true
+				m.versionsErr = nil
+				return m, m.loadRegionVersions(sub, loc)
+			default:
+				m.loading = true
+				m.statusMsg = ""
+				return m, m.loadSelectedClusters
 			}
-			m.loading = true
-			m.statusMsg = ""
-			return m, m.loadSelectedClusters
 		}
 		if m.state == viewDetail && m.detail != nil {
+			if m.detail.isOperationsTab() {
+				m.detail.opsLoading = true
+				m.detail.opsErr = ""
+				return m, m.loadClusterOperationLogs()
+			}
 			m.detail.loadingDetail = true
 			m.detail.detailErr = ""
 			return m, m.loadClusterDetail(m.detail.cluster)
@@ -982,11 +1075,12 @@ func (m Model) View() string {
 	switch m.state {
 	case viewDetail:
 		w := m.terminalWidth()
+		tabs := m.detail.renderTabBar(w)
 		lines := m.detail.buildLines(w)
-		budget := m.detailContentBudget(header)
+		budget := m.detailScrollBudget(header)
 		m.detail.clampScrollWithBudget(w, lines, budget, &m.detail.search)
 		maxLines := pickMaxLogicalLines(lines, m.detail.scroll, w, budget)
-		body := header + m.detail.renderWithMaxLines(w, maxLines)
+		body := header + tabs + m.detail.renderWithMaxLines(w, maxLines)
 		if p := m.detail.search.prompt(); p != "" {
 			body += "\n" + p
 		} else if s := searchStatusLine(&m.detail.search); s != "" {
@@ -1021,6 +1115,10 @@ func (m Model) View() string {
 		view += "\n" + stoppedStyle.Render(m.confirmMsg)
 	default:
 		view = header + m.renderListTabs() + m.renderListBody()
+	}
+
+	if m.regionPicker.active && m.state == viewList && m.listTab == tabAvailableVersions {
+		view += m.renderRegionPicker(m.width)
 	}
 
 	if m.statusMsg != "" {
@@ -1158,46 +1256,62 @@ func (m *Model) handleCommandKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) renderListTabs() string {
 	var b strings.Builder
 	b.WriteString(" ")
-	if m.listTab == tabClusters {
-		b.WriteString(selectedItemStyle.Render("[Clusters]"))
-	} else {
-		b.WriteString(itemStyle.Render(" Clusters "))
-	}
+	writeListTab(&b, m.listTab == tabClusters, "Clusters")
 	b.WriteString(statusStyle.Render(" │ "))
-	rel := releasesTabLabel(m.hasNewReleases)
-	if m.listTab == tabReleases {
-		b.WriteString(selectedItemStyle.Render("[" + rel + "]"))
-	} else {
-		b.WriteString(itemStyle.Render(" " + rel + " "))
-	}
+	writeListTab(&b, m.listTab == tabReleases, releasesTabLabel(m.hasNewReleases))
+	b.WriteString(statusStyle.Render(" │ "))
+	writeListTab(&b, m.listTab == tabAvailableVersions, listTabLabelAvailableVersions)
 	b.WriteString("\n")
 	b.WriteString(statusStyle.Render(strings.Repeat("─", min(m.width, 120))))
 	b.WriteString("\n")
 	return b.String()
 }
 
+func writeListTab(b *strings.Builder, selected bool, label string) {
+	if selected {
+		b.WriteString(selectedItemStyle.Render("[" + label + "]"))
+	} else {
+		b.WriteString(itemStyle.Render(" " + label + " "))
+	}
+}
+
 func releasesTabLabel(hasNew bool) string {
 	if hasNew {
-		return "Releases " + runningStyle.Render("●") + " New"
+		return listTabLabelAKSReleases + " " + runningStyle.Render("●") + " New"
 	}
-	return "Releases"
+	return listTabLabelAKSReleases
 }
 
 func (m Model) renderListBody() string {
-	if m.listTab == tabReleases {
+	switch m.listTab {
+	case tabReleases:
 		if m.releasesLoading && len(m.releases.items) == 0 {
 			return statusStyle.Render("  Loading AKS releases from GitHub...") + "\n"
 		}
 		if m.releasesErr != nil {
-			return stoppedStyle.Render("  "+m.releasesErr.Error()) + "\n" + helpStyle.Render("r: retry | tab: clusters | q: quit")
+			return stoppedStyle.Render("  "+m.releasesErr.Error()) + "\n" + helpStyle.Render("r: retry | "+helpSwitchTab+" | q: quit")
 		}
 		return m.releases.render(m.width)
+	case tabAvailableVersions:
+		loc, _ := m.versionsQueryContext()
+		if loc == "" {
+			return statusStyle.Render("  Pick a region to check available versions.") + "\n"
+		}
+		if m.versionsLoading && m.versions.data.locationKey != loc {
+			return statusStyle.Render("  Loading Kubernetes versions for "+loc+"...") + "\n"
+		}
+		if m.versionsErr != nil {
+			return stoppedStyle.Render("  "+m.versionsErr.Error()) + "\n" + helpStyle.Render("r: retry | /: region | "+helpSwitchTab+" | q: quit")
+		}
+		return m.versions.render(m.width)
+	default:
+		return m.list.renderBody(m.width)
 	}
-	return m.list.renderBody(m.width)
 }
 
 func (m Model) toggleListTab() (tea.Model, tea.Cmd) {
-	if m.listTab == tabClusters {
+	switch m.listTab {
+	case tabClusters:
 		m.listTab = tabReleases
 		if len(m.releases.items) > 0 {
 			_ = writeLastSeenRelease(m.releases.items[0].TagName)
@@ -1207,10 +1321,63 @@ func (m Model) toggleListTab() (tea.Model, tea.Cmd) {
 			m.releasesLoading = true
 			return m, m.loadReleases()
 		}
-	} else {
+	case tabReleases:
+		m.listTab = tabAvailableVersions
+		m.openVersionsRegionPicker()
+		loc, sub := m.versionsQueryContext()
+		if loc != "" && sub != "" && m.versions.data.locationKey != loc && !m.versionsLoading {
+			m.versionsLoading = true
+			m.versionsErr = nil
+			return m, m.loadRegionVersions(sub, loc)
+		}
+	default:
+		m.regionPicker.close()
 		m.listTab = tabClusters
 	}
 	return m, nil
+}
+
+func (m *Model) openVersionsRegionPicker() {
+	m.regionPicker.begin(m.versionsLocation, m.regionPickerCandidates())
+}
+
+func (m Model) versionsQueryContext() (location, subscriptionID string) {
+	if m.versionsLocation != "" {
+		sub := m.versionsSub
+		if sub == "" {
+			sub = m.selectedSub
+		}
+		return m.versionsLocation, sub
+	}
+	return "", m.selectedSub
+}
+
+func (m Model) loadRegionVersions(subscriptionID, location string) tea.Cmd {
+	client := m.client
+	return func() tea.Msg {
+		ctx := context.Background()
+		catalog, err := client.GetRegionKubernetesVersions(ctx, subscriptionID, location)
+		if err != nil {
+			return versionsLoadedMsg{err: err}
+		}
+		return versionsLoadedMsg{data: versionTabData{
+			locationKey: location,
+			catalog:     catalog,
+		}}
+	}
+}
+
+func (m Model) loadClusterOperationLogs() tea.Cmd {
+	if m.detail == nil {
+		return nil
+	}
+	c := m.detail.cluster
+	client := m.client
+	return func() tea.Msg {
+		ctx := context.Background()
+		entries, err := client.ListClusterOperationLogs(ctx, c.SubscriptionID, c.ResourceGroup, c.Name, c.ResourceID, azure.DefaultActivityLogQueryDays)
+		return operationsLoadedMsg{entries: entries, err: err}
+	}
 }
 
 func (m Model) loadClusterDetail(c azure.Cluster) tea.Cmd {

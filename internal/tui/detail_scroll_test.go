@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -18,13 +19,18 @@ func richTestCluster() azure.Cluster {
 		PowerState:        "Running",
 		SKU:               "Base",
 		Tier:              "Free",
-	}
-	for i := 0; i < 10; i++ {
-		cluster.NodePools = append(cluster.NodePools, azure.NodePool{
-			Name:   string(rune('a'+i)) + "pool",
+		NodePools: []azure.NodePool{{
+			Name:   "nodepool1",
 			VMSize: "Standard_DS2_v2",
 			Count:  3,
 			Mode:   "System",
+			Type:   "VirtualMachineScaleSets",
+		}},
+	}
+	for i := 0; i < 12; i++ {
+		cluster.MaintenanceConfigs = append(cluster.MaintenanceConfigs, azure.MaintenanceConfig{
+			Name:  fmt.Sprintf("maint-%d", i),
+			Lines: []string{strings.Repeat("Sunday maintenance slot ", 8)},
 		})
 	}
 	return cluster
@@ -78,7 +84,7 @@ func TestModelClusterDetailScrollJAndK(t *testing.T) {
 	if top == scrolled {
 		t.Fatal("j must change cluster detail view")
 	}
-	if !strings.Contains(scrolled, "Node Pools") && !strings.Contains(scrolled, "pool") {
+	if !strings.Contains(scrolled, "[maint-") {
 		t.Fatalf("j should reveal lower sections, tail: %q", scrolled[len(scrolled)-min(400, len(scrolled)):])
 	}
 	for range 30 {

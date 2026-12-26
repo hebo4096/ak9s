@@ -70,19 +70,34 @@ type Cluster struct {
 // NodePool represents an AKS node pool.
 type NodePool struct {
 	Name              string
+	Type              string
 	VMSize            string
 	Count             int
 	MinCount          int
 	MaxCount          int
 	Mode              string
 	OSType            string
+	OSSKU             string
+	OSDiskType        string
 	OSDiskSizeGB      int
+	MaxPods           int
 	PowerState        string
+	ProvisioningState string
 	K8sVersion        string
 	VnetSubnet        string
 	PodSubnet         string
 	NodeImageVersion  string
 	EnableAutoScaling bool
+	AvailabilityZones []string
+	ScaleSetPriority  string
+	SpotMaxPrice      string
+	ScaleDownMode     string
+	MaxSurge          string
+	NodeLabels        map[string]string
+	NodeTaints        []string
+	ManualVMCounts    []VMSizeCount
+	StatusVMCounts    []VMSizeCount
+	Upgrade           AgentPoolUpgradeInfo
 }
 
 // Client wraps Azure SDK clients for AKS management.
@@ -450,6 +465,47 @@ func mapCluster(mc *armcontainerservice.ManagedCluster, sub Subscription) Cluste
 				np := NodePool{
 					Name:   deref(pool.Name),
 					VMSize: deref(pool.VMSize),
+				}
+				if pool.Type != nil {
+					np.Type = string(*pool.Type)
+				}
+				np.ProvisioningState = deref(pool.ProvisioningState)
+				if pool.OSSKU != nil {
+					np.OSSKU = string(*pool.OSSKU)
+				}
+				if pool.OSDiskType != nil {
+					np.OSDiskType = string(*pool.OSDiskType)
+				}
+				if pool.MaxPods != nil {
+					np.MaxPods = int(*pool.MaxPods)
+				}
+				if pool.AvailabilityZones != nil {
+					for _, z := range pool.AvailabilityZones {
+						np.AvailabilityZones = append(np.AvailabilityZones, deref(z))
+					}
+				}
+				if pool.ScaleSetPriority != nil {
+					np.ScaleSetPriority = string(*pool.ScaleSetPriority)
+				}
+				if pool.SpotMaxPrice != nil {
+					np.SpotMaxPrice = fmt.Sprintf("%g", *pool.SpotMaxPrice)
+				}
+				if pool.ScaleDownMode != nil {
+					np.ScaleDownMode = string(*pool.ScaleDownMode)
+				}
+				if pool.UpgradeSettings != nil && pool.UpgradeSettings.MaxSurge != nil {
+					np.MaxSurge = *pool.UpgradeSettings.MaxSurge
+				}
+				if pool.NodeLabels != nil {
+					np.NodeLabels = make(map[string]string)
+					for k, v := range pool.NodeLabels {
+						np.NodeLabels[k] = deref(v)
+					}
+				}
+				if pool.NodeTaints != nil {
+					for _, t := range pool.NodeTaints {
+						np.NodeTaints = append(np.NodeTaints, deref(t))
+					}
 				}
 				if pool.EnableAutoScaling != nil && *pool.EnableAutoScaling {
 					np.EnableAutoScaling = true

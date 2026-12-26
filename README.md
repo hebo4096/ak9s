@@ -13,7 +13,8 @@ A k9s-like TUI tool for managing Azure Kubernetes Service (AKS) clusters.
 ## Features
 
 - List AKS clusters across Azure subscriptions
-- View detailed cluster information (General, Upgrades/Autoscaling, Maintenance, Network, Node Pools, Tags, Addons, Extensions)
+- View cluster detail with **tabs**: Managed Cluster summary, each **node pool** (VMSS vs Virtual Machines), and **Operation Logs** (AKS async ops + Activity Log)
+- List tabs: **Clusters**, **AKS Releases** (GitHub calendar), **Available Versions** (`az aks get-versions` style per Azure region; **Kubernetes Official** and **LTS** tables)
 - Browse latest AKS calendar releases from GitHub (tab on the list view)
 - Start / Stop / Delete clusters with commands
 - Bulk operations (`/stop /bulk`, `/delete /bulk`)
@@ -67,7 +68,7 @@ ak9s
 
 Multiple targets can be specified: `/start NAME1/RG1 NAME2/RG2`
 
-Use `Tab` on the cluster list to switch to **Releases**; in command mode, `Tab` completes commands. Paste (including multi-line) works in command input when the terminal supports bracketed paste.
+Use `Tab` on the cluster list to cycle **Clusters → AKS Releases → Available Versions**. **Available Versions** opens a region field immediately—type a prefix (e.g. `east`) and pick a location to load the regional catalog (`az aks get-versions -l`). Press **`/`** anytime on that tab to change region. In cluster detail, `Tab` switches **Managed Cluster**, node pools, and **Failed Operation Logs**. In command mode, `Tab` completes commands. Paste (including multi-line) works in command input when the terminal supports bracketed paste.
 
 ## License
 

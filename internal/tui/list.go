@@ -178,7 +178,7 @@ func (l *listView) renderBody(width int) string {
 	b.WriteString("\n")
 
 	// Help
-	b.WriteString(helpStyle.Render("tab: releases | ↑/k: up | ↓/j: down | p/P: page | enter: details | /help: usage | r: refresh | q: quit"))
+	b.WriteString(helpStyle.Render(helpSwitchTab + " | ↑/k: up | ↓/j: down | p/P: page | enter: details | /help: usage | r: refresh | q: quit"))
 
 	return b.String()
 }
