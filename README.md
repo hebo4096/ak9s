@@ -13,7 +13,8 @@ A k9s-like TUI tool for managing Azure Kubernetes Service (AKS) clusters.
 ## Features
 
 - List AKS clusters across Azure subscriptions
-- View detailed cluster information (General, Network, Node Pools, Tags, Addons, Extensions)
+- View detailed cluster information (General, Upgrades/Autoscaling, Maintenance, Network, Node Pools, Tags, Addons, Extensions)
+- Browse latest AKS calendar releases from GitHub (tab on the list view)
 - Start / Stop / Delete clusters with commands
 - Bulk operations (`/stop /bulk`, `/delete /bulk`)
 - Tab completion for commands and cluster names
@@ -22,7 +23,7 @@ A k9s-like TUI tool for managing Azure Kubernetes Service (AKS) clusters.
 
 ## Prerequisites
 
-- Go 1.25.8
+- Go 1.26.0 or later
 - Azure CLI (`az login`) or other Azure credentials configured via [DefaultAzureCredential](https://learn.microsoft.com/en-us/azure/developer/go/azure-sdk-authentication)
 
 ## Installation
@@ -66,7 +67,7 @@ ak9s
 
 Multiple targets can be specified: `/start NAME1/RG1 NAME2/RG2`
 
-Use `Tab` for command and cluster name completion.
+Use `Tab` on the cluster list to switch to **Releases**; in command mode, `Tab` completes commands. Paste (including multi-line) works in command input when the terminal supports bracketed paste.
 
 ## License
 

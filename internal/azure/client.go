@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,46 +34,55 @@ type Subscription struct {
 
 // Cluster represents an AKS cluster with key properties.
 type Cluster struct {
-	Name              string
-	ResourceGroup     string
-	ResourceID        string
-	Location          string
-	SubscriptionID    string
-	SubscriptionName  string
-	KubernetesVersion string
-	ProvisioningState string
-	PowerState        string
-	NodeCount         int
-	FQDN              string
-	NetworkPlugin     string
-	NetworkPolicy     string
-	NetworkDataplane  string
-	ServiceCIDR       string
-	DNSServiceIP      string
-	PodCIDR           string
-	SKU               string
-	Tier              string
-	Tags              map[string]string
-	NodePools         []NodePool
-	Addons            []string
-	Extensions        []string
-	ProvisioningError string
+	Name                     string
+	ResourceGroup            string
+	ResourceID               string
+	Location                 string
+	SubscriptionID           string
+	SubscriptionName         string
+	KubernetesVersion        string
+	ProvisioningState        string
+	PowerState               string
+	NodeCount                int
+	FQDN                     string
+	NetworkPlugin            string
+	NetworkPolicy            string
+	NetworkDataplane         string
+	ServiceCIDR              string
+	DNSServiceIP             string
+	PodCIDR                  string
+	SKU                      string
+	Tier                     string
+	Tags                     map[string]string
+	NodePools                []NodePool
+	Addons                   []string
+	Extensions               []string
+	ProvisioningError        string
+	OutboundType             string
+	UpgradeChannel           string
+	NodeOSUpgradeChannel     string
+	SupportPlan              string
+	NodeProvisioningMode     string
+	ClusterAutoscalerEnabled bool
+	MaintenanceConfigs       []MaintenanceConfig
 }
 
 // NodePool represents an AKS node pool.
 type NodePool struct {
-	Name         string
-	VMSize       string
-	Count        int
-	MinCount     int
-	MaxCount     int
-	Mode         string
-	OSType       string
-	OSDiskSizeGB int
-	PowerState   string
-	K8sVersion   string
-	VnetSubnet   string
-	PodSubnet    string
+	Name              string
+	VMSize            string
+	Count             int
+	MinCount          int
+	MaxCount          int
+	Mode              string
+	OSType            string
+	OSDiskSizeGB      int
+	PowerState        string
+	K8sVersion        string
+	VnetSubnet        string
+	PodSubnet         string
+	NodeImageVersion  string
+	EnableAutoScaling bool
 }
 
 // Client wraps Azure SDK clients for AKS management.
@@ -178,13 +188,18 @@ func (c *Client) ListSubscriptions(ctx context.Context) ([]Subscription, error) 
 // ListClusters returns all AKS clusters across all subscriptions.
 func (c *Client) ListClusters(ctx context.Context, subscriptions []Subscription) ([]Cluster, error) {
 	var clusters []Cluster
+	var errs []error
 
 	for _, sub := range subscriptions {
 		subClusters, err := c.listClustersInSubscription(ctx, sub)
 		if err != nil {
-			continue // skip subscriptions where we lack permissions
+			errs = append(errs, fmt.Errorf("%s: %w", sub.Name, err))
+			continue
 		}
 		clusters = append(clusters, subClusters...)
+	}
+	if len(clusters) == 0 && len(errs) > 0 {
+		return nil, fmt.Errorf("list clusters failed: %w", errors.Join(errs...))
 	}
 	return clusters, nil
 }
@@ -398,8 +413,24 @@ func mapCluster(mc *armcontainerservice.ManagedCluster, sub Subscription) Cluste
 			c.PowerState = string(*props.PowerState.Code)
 		}
 
+		if props.AutoUpgradeProfile != nil {
+			if props.AutoUpgradeProfile.UpgradeChannel != nil {
+				c.UpgradeChannel = string(*props.AutoUpgradeProfile.UpgradeChannel)
+			}
+			if props.AutoUpgradeProfile.NodeOSUpgradeChannel != nil {
+				c.NodeOSUpgradeChannel = string(*props.AutoUpgradeProfile.NodeOSUpgradeChannel)
+			}
+		}
+
+		if props.SupportPlan != nil {
+			c.SupportPlan = string(*props.SupportPlan)
+		}
+
 		if props.NetworkProfile != nil {
 			np := props.NetworkProfile
+			if np.OutboundType != nil {
+				c.OutboundType = string(*np.OutboundType)
+			}
 			if np.NetworkPlugin != nil {
 				c.NetworkPlugin = string(*np.NetworkPlugin)
 			}
@@ -420,6 +451,11 @@ func mapCluster(mc *armcontainerservice.ManagedCluster, sub Subscription) Cluste
 					Name:   deref(pool.Name),
 					VMSize: deref(pool.VMSize),
 				}
+				if pool.EnableAutoScaling != nil && *pool.EnableAutoScaling {
+					np.EnableAutoScaling = true
+					c.ClusterAutoscalerEnabled = true
+				}
+				np.NodeImageVersion = deref(pool.NodeImageVersion)
 				if pool.Count != nil {
 					np.Count = int(*pool.Count)
 					c.NodeCount += np.Count

@@ -8,9 +8,12 @@ import (
 )
 
 type detailView struct {
-	cluster  azure.Cluster
-	scroll   int
-	maxLines int
+	cluster       azure.Cluster
+	scroll        int
+	maxLines      int
+	loadingDetail bool
+	detailErr     string
+	search        vimSearcher
 }
 
 func newDetailView(cluster azure.Cluster) detailView {
@@ -31,7 +34,12 @@ func (d *detailView) down() {
 	d.scroll++
 }
 
-func (d *detailView) render(width int) string {
+func (d *detailView) renderWithMaxLines(width, maxLines int) string {
+	lines := d.buildLines(width)
+	return renderScrollable(lines, d.scroll, maxLines, width, &d.search, 0)
+}
+
+func (d *detailView) buildLines(width int) []string {
 	var lines []string
 	c := d.cluster
 
@@ -50,7 +58,7 @@ func (d *detailView) render(width int) string {
 		if c.ProvisioningError != "" {
 			errText := c.ProvisioningError
 			// Wrap error message to fit within terminal width
-			labelWidth := 22 // "  Operation Error: " label width
+			labelWidth := clusterDetailValueColumn
 			maxLen := width - labelWidth
 			if maxLen < 20 {
 				maxLen = 60
@@ -85,7 +93,53 @@ func (d *detailView) render(width int) string {
 	lines = append(lines, renderField("  FQDN", c.FQDN))
 	lines = append(lines, renderField("  Total Nodes", fmt.Sprintf("%d", c.NodeCount)))
 	lines = append(lines, renderField("  SKU / Tier", fmt.Sprintf("%s / %s", c.SKU, c.Tier)))
+	if c.SupportPlan != "" {
+		lines = append(lines, renderField("  Support Plan", c.SupportPlan))
+	}
+	if c.OutboundType != "" {
+		lines = append(lines, renderField("  Outbound Type", c.OutboundType))
+	}
 	lines = append(lines, "")
+
+	lines = append(lines, sectionStyle.Render("  Upgrades & Autoscaling"))
+	upgradeChannel := c.UpgradeChannel
+	if upgradeChannel == "" {
+		upgradeChannel = "none"
+	}
+	nodeOSChannel := c.NodeOSUpgradeChannel
+	if nodeOSChannel == "" {
+		nodeOSChannel = "none"
+	}
+	lines = append(lines, renderField("  Upgrade Channel", upgradeChannel))
+	lines = append(lines, renderField("  Node OS Upgrade Channel", nodeOSChannel))
+
+	nap := "disabled (Manual)"
+	if c.NodeProvisioningMode != "" {
+		if c.NodeProvisioningMode == "Auto" {
+			nap = "enabled (Auto / NAP)"
+		} else {
+			nap = c.NodeProvisioningMode
+		}
+	}
+	lines = append(lines, renderField("  Node Auto Provisioning", nap))
+
+	ca := "disabled"
+	if c.ClusterAutoscalerEnabled {
+		ca = "enabled (at least one pool)"
+	}
+	lines = append(lines, renderField("  Cluster Autoscaler", ca))
+	lines = append(lines, "")
+
+	if len(c.MaintenanceConfigs) > 0 {
+		lines = append(lines, sectionStyle.Render("  Maintenance Configuration"))
+		for _, mc := range c.MaintenanceConfigs {
+			lines = append(lines, headerStyle.Render("    ["+mc.Name+"]"))
+			for _, ln := range mc.Lines {
+				lines = append(lines, statusStyle.Render("      "+ln))
+			}
+		}
+		lines = append(lines, "")
+	}
 
 	// Network
 	lines = append(lines, sectionStyle.Render("  Network"))
@@ -123,6 +177,14 @@ func (d *detailView) render(width int) string {
 		lines = append(lines, renderField("    OS Disk Size", fmt.Sprintf("%d GB", np.OSDiskSizeGB)))
 		lines = append(lines, renderFieldRaw("    Power State", poolState))
 		lines = append(lines, renderField("    K8s Version", np.K8sVersion))
+		if np.NodeImageVersion != "" {
+			lines = append(lines, renderField("    Node Image Version", np.NodeImageVersion))
+		}
+		autoscale := "disabled"
+		if np.EnableAutoScaling {
+			autoscale = "enabled"
+		}
+		lines = append(lines, renderField("    Cluster Autoscaler", autoscale))
 		vnetSubnet := np.VnetSubnet
 		if vnetSubnet == "" {
 			vnetSubnet = "none (auto-generated)"
@@ -167,43 +229,40 @@ func (d *detailView) render(width int) string {
 	}
 
 	lines = append(lines, "")
-	lines = append(lines, helpStyle.Render("esc/backspace: back | ↑/k: scroll up | ↓/j: scroll down | q: quit"))
-
-	// Apply scroll - cap so last page always shows maxLines rows
-	maxScroll := len(lines) - d.maxLines
-	if maxScroll < 0 {
-		maxScroll = 0
+	status := "esc/ctrl+c: clear search / back to list | / ?: search | n N: next/prev | r: refresh | ↑/↓: scroll | q: quit"
+	if d.loadingDetail {
+		status = statusStyle.Render("  Reloading from Azure...") + "\n" + helpStyle.Render(status)
+	} else if d.detailErr != "" {
+		status = stoppedStyle.Render("  "+d.detailErr) + "\n" + helpStyle.Render(status)
+	} else {
+		status = helpStyle.Render(status)
 	}
-	if d.scroll > maxScroll {
-		d.scroll = maxScroll
-	}
-	if d.scroll < 0 {
-		d.scroll = 0
-	}
+	lines = append(lines, status)
+	return lines
+}
 
-	end := d.scroll + d.maxLines
-	if end > len(lines) {
-		end = len(lines)
+// clusterDetailValueColumn is the rune index where values start (label + colon + pad).
+const clusterDetailValueColumn = 30
+
+func padLabelToValueColumn(label string) string {
+	withColon := label + ":"
+	n := visibleRuneLen(withColon)
+	if n >= clusterDetailValueColumn {
+		return withColon + " "
 	}
+	return withColon + strings.Repeat(" ", clusterDetailValueColumn-n)
+}
 
-	visible := lines[d.scroll:end]
-
-	// Truncate lines to terminal width to prevent wrapping
-	if width > 0 {
-		for i, line := range visible {
-			visible[i] = truncateVisual(line, width)
-		}
-	}
-
-	return strings.Join(visible, "\n")
+func visibleRuneLen(s string) int {
+	return len([]rune(ansiRegex.ReplaceAllString(s, "")))
 }
 
 func renderField(label, value string) string {
-	return labelStyle.Render(label+":") + " " + valueStyle.Render(value)
+	return labelStyle.Render(padLabelToValueColumn(label)) + valueStyle.Render(value)
 }
 
 func renderFieldRaw(label, value string) string {
-	return labelStyle.Render(label+":") + " " + value
+	return labelStyle.Render(padLabelToValueColumn(label)) + value
 }
 
 func isLetter(b byte) bool {

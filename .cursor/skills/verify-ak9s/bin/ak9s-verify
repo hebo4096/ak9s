@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""PTY harness for driving the AK9S TUI during verification."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+from pathlib import Path
+
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = SKILL_ROOT.parent.parent.parent
+BIN_DIR = SKILL_ROOT / ".bin"
+STATE_ROOT = SKILL_ROOT / "state"
+ARTIFACTS_ROOT = SKILL_ROOT / "artifacts"
+MAIN_GO = REPO_ROOT / "main.go"
+
+
+def run_id() -> str:
+    rid = os.environ.get("AK9S_VERIFY_RUN_ID")
+    if not rid:
+        rid = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
+        os.environ["AK9S_VERIFY_RUN_ID"] = rid
+    return rid
+
+
+def state_dir() -> Path:
+    d = STATE_ROOT / run_id()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def artifacts_dir() -> Path:
+    d = ARTIFACTS_ROOT / run_id()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def binary_path() -> Path:
+    return BIN_DIR / "ak9s"
+
+
+def pid_file() -> Path:
+    return state_dir() / "ak9s.pid"
+
+
+def cmd_build(_: argparse.Namespace) -> int:
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    out = binary_path()
+    proc = subprocess.run(
+        ["go", "build", "-o", str(out), str(MAIN_GO)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout)
+        return proc.returncode
+    if not os.access(out, os.X_OK):
+        out.chmod(0o755)
+    print(str(out))
+    return 0
+
+
+def cmd_doctor(_: argparse.Namespace) -> int:
+    issues: list[str] = []
+
+    if shutil.which("go") is None:
+        issues.append("go: not on PATH")
+    else:
+        v = subprocess.run(["go", "version"], capture_output=True, text=True)
+        if v.returncode != 0:
+            issues.append("go version: failed")
+        else:
+            print("go:", v.stdout.strip())
+
+    if shutil.which("az") is None:
+        issues.append("az: not on PATH (README prerequisite; login required for live Azure)")
+    else:
+        az = subprocess.run(["az", "account", "show", "-o", "tsv"], capture_output=True, text=True)
+        if az.returncode != 0:
+            issues.append("az account show: no active login (run `az login`)")
+        else:
+            line = (az.stdout or "").strip().split("\n", 1)[0]
+            print("azure:", line[:120] + ("..." if len(line) > 120 else ""))
+
+    if not binary_path().is_file():
+        issues.append(f"binary missing: {binary_path()} (run: ak9s-verify build)")
+    else:
+        print("binary:", binary_path())
+
+    pf = pid_file()
+    if pf.is_file():
+        try:
+            pid = int(pf.read_text().strip())
+            os.kill(pid, 0)
+            issues.append(f"stale verify session: pid {pid} still running (run: ak9s-verify cleanup)")
+        except (OSError, ValueError):
+            pass
+
+    print("run_id:", run_id())
+    print("artifacts:", artifacts_dir())
+
+    if issues:
+        sys.stderr.write("doctor: FAILED\n")
+        for i in issues:
+            sys.stderr.write(f"  - {i}\n")
+        return 1
+
+    print("doctor: ok")
+    return 0
+
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE.sub("", text)
+
+
+BOOT_PATTERNS = [
+    re.compile(r"Select Subscription"),
+    re.compile(r"enter: details"),
+    re.compile(r"No AKS clusters found"),
+    re.compile(r"Error:"),
+]
+
+LIST_READY_PATTERNS = [
+    re.compile(r"enter: details"),
+    re.compile(r"No AKS clusters found"),
+]
+
+
+def read_until(fd: int, deadline: float, patterns: list[re.Pattern[str]], buf: list[str]) -> bool:
+    def visible() -> str:
+        return strip_ansi("".join(buf))
+
+    data = visible()
+    while time.time() < deadline:
+        for pat in patterns:
+            if pat.search(data):
+                return True
+        r, _, _ = select.select([fd], [], [], 0.25)
+        if not r:
+            continue
+        try:
+            chunk = os.read(fd, 4096).decode("utf-8", errors="replace")
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.append(chunk)
+        data = visible()
+    return any(p.search(visible()) for p in patterns)
+
+
+def drain_fd(fd: int, buf: list[str], seconds: float = 0.8) -> None:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.12)
+        if not r:
+            continue
+        try:
+            chunk = os.read(fd, 4096).decode("utf-8", errors="replace")
+        except OSError:
+            break
+        if chunk:
+            buf.append(chunk)
+
+
+def send_keys(master: int, keys: str) -> None:
+    os.write(master, keys.encode("utf-8"))
+
+
+def set_pty_size(fd: int, rows: int, cols: int) -> None:
+    winsize = struct.pack("HHHH", rows, cols, 0, 0)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+
+
+def boot_to_cluster_list(master: int, transcript: list[str]) -> tuple[str, int]:
+    """Wait for boot, optional subscription select; return visible screen or fail."""
+    deadline_ready = time.time() + 180.0
+    if not read_until(master, deadline_ready, BOOT_PATTERNS, transcript):
+        return strip_ansi("".join(transcript)), 1
+
+    screen = strip_ansi("".join(transcript))
+    if "Select Subscription" in screen and not LIST_READY_PATTERNS[0].search(screen):
+        send_keys(master, "\r")
+        transcript.clear()
+        if not read_until(master, time.time() + 120, LIST_READY_PATTERNS, transcript):
+            return screen + strip_ansi("".join(transcript)), 1
+        screen = strip_ansi("".join(transcript))
+
+    if "Error:" in screen and not LIST_READY_PATTERNS[0].search(screen) and "No AKS clusters found" not in screen:
+        return screen, 1
+    if "No AKS clusters found" in screen:
+        return screen, 2
+    return screen, 0
+
+
+def drive_help_feature(artifact_name: str = "help.txt") -> int:
+    if not binary_path().is_file():
+        sys.stderr.write("binary missing; run ak9s-verify build first\n")
+        return 1
+
+    pid_f = pid_file()
+    out_path = artifacts_dir() / artifact_name
+    transcript: list[str] = []
+
+    rows, cols = 40, 120
+    master, slave = pty.openpty()
+    set_pty_size(slave, rows, cols)
+    child_env = os.environ.copy()
+    child_env.update(
+        {
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "COLUMNS": str(cols),
+            "LINES": str(rows),
+        }
+    )
+
+    proc = subprocess.Popen(
+        [str(binary_path())],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=child_env,
+        preexec_fn=os.setsid,
+        cwd=REPO_ROOT,
+    )
+    os.close(slave)
+    pid_f.write_text(str(proc.pid))
+
+    try:
+        os.set_blocking(master, False)
+        screen, boot_rc = boot_to_cluster_list(master, transcript)
+        if boot_rc == 1:
+            out_path.write_text(screen, encoding="utf-8")
+            sys.stderr.write("timeout or error waiting for main view (see transcript)\n")
+            return 1
+        if boot_rc == 2:
+            out_path.write_text(screen, encoding="utf-8")
+            sys.stderr.write("no clusters for help drive\n")
+            return 1
+
+        send_keys(master, "\x1b")
+        time.sleep(0.15)
+        send_keys(master, "/")
+        time.sleep(0.2)
+        for ch in "help":
+            send_keys(master, ch)
+            time.sleep(0.05)
+        send_keys(master, "\r")
+        transcript.clear()
+        if not read_until(master, time.time() + 30, [re.compile(r"Available Commands")], transcript):
+            full = screen + strip_ansi("".join(transcript))
+            out_path.write_text(full, encoding="utf-8")
+            sys.stderr.write("did not see help overlay (Available Commands)\n")
+            return 1
+
+        full = screen + strip_ansi("".join(transcript))
+        if "/start NAME/RG" not in full:
+            out_path.write_text(full, encoding="utf-8")
+            sys.stderr.write("help text incomplete\n")
+            return 1
+
+        out_path.write_text(full, encoding="utf-8")
+        print("evidence:", out_path)
+        return 0
+    finally:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            proc.wait(timeout=3)
+        if pid_f.is_file():
+            pid_f.unlink(missing_ok=True)
+
+
+def drive_vim_search_feature(artifact_name: str = "vim-search.txt") -> int:
+    if not binary_path().is_file():
+        sys.stderr.write("binary missing; run ak9s-verify build first\n")
+        return 1
+
+    pid_f = pid_file()
+    out_path = artifacts_dir() / artifact_name
+    transcript: list[str] = []
+
+    rows, cols = 40, 120
+    master, slave = pty.openpty()
+    set_pty_size(slave, rows, cols)
+    child_env = os.environ.copy()
+    child_env.update(
+        {
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "COLUMNS": str(cols),
+            "LINES": str(rows),
+        }
+    )
+
+    proc = subprocess.Popen(
+        [str(binary_path())],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=child_env,
+        preexec_fn=os.setsid,
+        cwd=REPO_ROOT,
+    )
+    os.close(slave)
+    pid_f.write_text(str(proc.pid))
+
+    try:
+        os.set_blocking(master, False)
+        screen, boot_rc = boot_to_cluster_list(master, transcript)
+        if boot_rc == 1:
+            out_path.write_text(screen, encoding="utf-8")
+            sys.stderr.write("timeout or error waiting for main view (see transcript)\n")
+            return 1
+        if boot_rc == 2:
+            out_path.write_text(screen, encoding="utf-8")
+            sys.stderr.write("no clusters for vim-search drive\n")
+            return 1
+
+        send_keys(master, "\r")
+        transcript.clear()
+        if not read_until(
+            master,
+            time.time() + 90,
+            [re.compile(r"Name:.*ak9s"), re.compile(r"Kubernetes Version")],
+            transcript,
+        ):
+            out_path.write_text(screen + strip_ansi("".join(transcript)), encoding="utf-8")
+            sys.stderr.write("did not open cluster detail (expected Name: ak9s)\n")
+            return 1
+
+        time.sleep(0.3)
+        send_keys(master, "/")
+        time.sleep(0.35)
+        query = "ak9s"
+        for ch in query:
+            send_keys(master, ch)
+            time.sleep(0.06)
+        transcript.clear()
+        if not read_until(master, time.time() + 10, [re.compile(r"/" + re.escape(query))], transcript):
+            part = strip_ansi("".join(transcript))
+            out_path.write_text(screen + part, encoding="utf-8")
+            sys.stderr.write("vim search prompt did not accept query after /\n")
+            return 1
+        send_keys(master, "\r")
+        time.sleep(0.25)
+        transcript.clear()
+        if not read_until(
+            master,
+            time.time() + 20,
+            [
+                re.compile(re.escape(query) + r"\s+\d+/\d+"),
+                re.compile(r"Pattern not found"),
+            ],
+            transcript,
+        ):
+            part = strip_ansi("".join(transcript))
+            out_path.write_text(screen + part, encoding="utf-8")
+            sys.stderr.write("search did not commit (expected ak9s N/M or Pattern not found)\n")
+            return 1
+
+        send_keys(master, "\x03")
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            sys.stderr.write("detail ctrl+c should not quit the app\n")
+            return 1
+        transcript.clear()
+        if read_until(master, time.time() + 8, [re.compile(r"enter: details")], transcript):
+            sys.stderr.write("first ctrl+c should clear search, not return to list yet\n")
+            return 1
+        send_keys(master, "\x03")
+        time.sleep(0.5)
+        send_keys(master, "k")
+        transcript.clear()
+        if not read_until(master, time.time() + 20, [re.compile(r"tab: releases")], transcript):
+            part = strip_ansi("".join(transcript))
+            out_path.write_text(part, encoding="utf-8")
+            sys.stderr.write("second ctrl+c on detail should return to cluster list\n")
+            return 1
+
+        send_keys(master, "/")
+        time.sleep(0.35)
+        transcript.clear()
+        if not read_until(master, time.time() + 10, [re.compile(r"tab: complete")], transcript):
+            sys.stderr.write("did not enter command mode\n")
+            return 1
+        send_keys(master, "\x03")
+        time.sleep(0.6)
+        if proc.poll() is not None:
+            sys.stderr.write("command-mode ctrl+c should not quit the app\n")
+            return 1
+        send_keys(master, "r")
+        time.sleep(0.4)
+        transcript.clear()
+        if not read_until(master, time.time() + 25, [re.compile(r"AKS Clusters")], transcript):
+            part = strip_ansi("".join(transcript))
+            out_path.write_text(part, encoding="utf-8")
+            sys.stderr.write("command-mode ctrl+c did not return to list view\n")
+            return 1
+        recent = strip_ansi("".join(transcript))
+        if "tab: complete" in recent:
+            out_path.write_text(recent, encoding="utf-8")
+            sys.stderr.write("still in command mode after ctrl+c (tab: complete visible)\n")
+            return 1
+
+        full = recent
+        out_path.write_text(
+            "# vim-search verify: search commit, detail ctrl+c -> list, command ctrl+c cancel\n"
+            + full,
+            encoding="utf-8",
+        )
+        print("evidence:", out_path)
+        return 0
+    finally:
+        try:
+            if proc.poll() is None:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=5)
+        except (OSError, ProcessLookupError):
+            pass
+        if pid_f.is_file():
+            pid_f.unlink(missing_ok=True)
+
+
+def drive_cluster_detail_scroll_feature(artifact_name: str = "cluster-detail-scroll.txt") -> int:
+    if not binary_path().is_file():
+        sys.stderr.write("binary missing; run ak9s-verify build first\n")
+        return 1
+
+    pid_f = pid_file()
+    out_path = artifacts_dir() / artifact_name
+    transcript: list[str] = []
+
+    rows, cols = 40, 120
+    master, slave = pty.openpty()
+    set_pty_size(slave, rows, cols)
+    child_env = os.environ.copy()
+    child_env.update(
+        {
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "COLUMNS": str(cols),
+            "LINES": str(rows),
+        }
+    )
+
+    proc = subprocess.Popen(
+        [str(binary_path())],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=child_env,
+        preexec_fn=os.setsid,
+        cwd=REPO_ROOT,
+    )
+    os.close(slave)
+    pid_f.write_text(str(proc.pid))
+
+    try:
+        os.set_blocking(master, False)
+        screen, boot_rc = boot_to_cluster_list(master, transcript)
+        if boot_rc != 0:
+            out_path.write_text(screen, encoding="utf-8")
+            sys.stderr.write("need cluster list for detail scroll verify\n")
+            return 1
+
+        send_keys(master, "\r")
+        transcript.clear()
+        if not read_until(
+            master,
+            time.time() + 90,
+            [re.compile(r"General"), re.compile(r"Kubernetes Version")],
+            transcript,
+        ):
+            sys.stderr.write("cluster detail did not open\n")
+            return 1
+        time.sleep(1.5)
+        drain_fd(master, transcript, 0.5)
+        snap_top = strip_ansi("".join(transcript))
+        if "General" not in snap_top:
+            sys.stderr.write("General not visible at top of detail\n")
+            return 1
+
+        def scroll_down(n: int, key: str) -> None:
+            for _ in range(n):
+                send_keys(master, key)
+                time.sleep(0.04)
+
+        buf: list[str] = []
+        scroll_down(45, "j")
+        drain_fd(master, buf, 1.0)
+        snap_j = strip_ansi("".join(buf))
+        if snap_j == snap_top:
+            out_path.write_text(snap_top + "\n---\n" + snap_j, encoding="utf-8")
+            sys.stderr.write("scroll down (j) did not change cluster detail view\n")
+            return 1
+        lower = re.search(r"Node Pools|VM Size|Outbound Type|Network Policy", snap_j)
+        if not lower and "Node Pools" not in snap_top:
+            out_path.write_text(snap_j, encoding="utf-8")
+            sys.stderr.write("scrolled view should include lower detail sections\n")
+            return 1
+
+        scroll_down(45, "k")
+        buf2: list[str] = []
+        drain_fd(master, buf2, 1.0)
+        snap_k = strip_ansi("".join(buf2))
+        if "General" not in snap_k and "General" in snap_top:
+            out_path.write_text(snap_k, encoding="utf-8")
+            sys.stderr.write("k did not scroll back toward top (General)\n")
+            return 1
+
+        scroll_down(20, "\x1b[B")
+        buf3: list[str] = []
+        drain_fd(master, buf3, 1.0)
+        snap_arrow = strip_ansi("".join(buf3))
+        if snap_arrow == snap_k:
+            out_path.write_text(snap_arrow, encoding="utf-8")
+            sys.stderr.write("arrow-down did not change cluster detail view\n")
+            return 1
+        scroll_down(20, "\x1b[A")
+        buf4: list[str] = []
+        drain_fd(master, buf4, 1.0)
+        snap_arrow_up = strip_ansi("".join(buf4))
+        if snap_arrow_up == snap_arrow:
+            out_path.write_text(snap_arrow_up, encoding="utf-8")
+            sys.stderr.write("arrow-up did not change cluster detail view\n")
+            return 1
+
+        out_path.write_text(
+            "# cluster detail scroll verified (j/k/arrows; content changed)\n"
+            + snap_top[:800]
+            + "\n--- after j down ---\n"
+            + snap_j[:800]
+            + "\n--- after arrow down (from k) ---\n"
+            + snap_arrow[:400],
+            encoding="utf-8",
+        )
+        print("evidence:", out_path)
+        return 0
+    finally:
+        try:
+            if proc.poll() is None:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=5)
+        except (OSError, ProcessLookupError):
+            pass
+        if pid_f.is_file():
+            pid_f.unlink(missing_ok=True)
+
+
+def cmd_drive(args: argparse.Namespace) -> int:
+    artifact = args.artifact
+    if artifact == "help.txt":
+        defaults = {
+            "vim-search": "vim-search.txt",
+            "cluster-detail-scroll": "cluster-detail-scroll.txt",
+        }
+        artifact = defaults.get(args.feature, artifact)
+    if args.feature == "help":
+        return drive_help_feature(artifact)
+    if args.feature == "vim-search":
+        return drive_vim_search_feature(artifact)
+    if args.feature == "cluster-detail-scroll":
+        return drive_cluster_detail_scroll_feature(artifact)
+    sys.stderr.write(f"unknown feature recipe: {args.feature}\n")
+    return 1
+
+
+def cmd_cleanup(_: argparse.Namespace) -> int:
+    cleaned = 0
+    pf = pid_file()
+    if pf.is_file():
+        try:
+            pid = int(pf.read_text().strip())
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            cleaned += 1
+        except (OSError, ValueError, ProcessLookupError):
+            pass
+        pf.unlink(missing_ok=True)
+
+    for p in STATE_ROOT.glob("*/ak9s.pid"):
+        try:
+            pid = int(p.read_text().strip())
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            cleaned += 1
+        except (OSError, ValueError, ProcessLookupError):
+            pass
+        p.unlink(missing_ok=True)
+
+    print(f"cleanup: stopped {cleaned} recorded session(s); artifacts kept under {ARTIFACTS_ROOT}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="ak9s-verify")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("build", help="Build ak9s into .cursor/skills/verify-ak9s/.bin/").set_defaults(func=cmd_build)
+    sub.add_parser("doctor", help="Check toolchain, Azure login, and binary").set_defaults(func=cmd_doctor)
+    sub.add_parser("cleanup", help="Stop PTY sessions started by this harness").set_defaults(func=cmd_cleanup)
+
+    drive = sub.add_parser("drive", help="Run a feature recipe in an isolated PTY")
+    drive.add_argument(
+        "--feature",
+        required=True,
+        choices=["help", "vim-search", "cluster-detail-scroll"],
+    )
+    drive.add_argument("--artifact", default="help.txt", help="Filename under artifacts/<run_id>/")
+    drive.set_defaults(func=cmd_drive)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

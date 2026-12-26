@@ -1,3 +1,8 @@
+# verify-ak9s harness output
+.cursor/skills/verify-ak9s/.bin/
+.cursor/skills/verify-ak9s/state/
+.cursor/skills/verify-ak9s/artifacts/
+
 # Binary
 ak9s
 aks-manager

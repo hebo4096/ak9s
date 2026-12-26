@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/hebo4096/ak9s/internal/azure"
+	"github.com/hebo4096/ak9s/internal/releases"
 )
 
 type viewState int
@@ -18,9 +19,17 @@ type viewState int
 const (
 	viewList viewState = iota
 	viewDetail
+	viewReleaseDetail
 	viewCommand
 	viewConfirm
 	viewSubscription
+)
+
+type listTab int
+
+const (
+	tabClusters listTab = iota
+	tabReleases
 )
 
 // Messages
@@ -54,29 +63,48 @@ type provisioningErrorMsg struct {
 
 type tickMsg time.Time
 
+type clusterDetailLoadedMsg struct {
+	cluster azure.Cluster
+}
+
+type clusterDetailErrMsg struct {
+	err error
+}
+
+type releasesLoadedMsg struct {
+	items []releases.Release
+	err   error
+}
+
 // Model is the main TUI model.
 type Model struct {
-	client        *azure.Client
-	state         viewState
-	list          listView
-	detail        *detailView
-	loading       bool
-	err           error
-	width         int
-	height        int
-	commandBuf    string
-	statusMsg     string
-	logs          []string
-	runningOps    int
-	userInfo      azure.UserInfo
-	subscriptions []azure.Subscription
-	completions   []string
-	completionIdx int
-	confirmMsg    string
-	pendingAction func() (Model, tea.Cmd)
-	selectedSub string
-	subCursor   int
-	showHelp    bool
+	client          *azure.Client
+	state           viewState
+	list            listView
+	detail          *detailView
+	releaseDetail   *releaseDetailView
+	loading         bool
+	err             error
+	width           int
+	height          int
+	commandBuf      string
+	statusMsg       string
+	logs            []string
+	runningOps      int
+	userInfo        azure.UserInfo
+	subscriptions   []azure.Subscription
+	completions     []string
+	completionIdx   int
+	confirmMsg      string
+	pendingAction   func() (Model, tea.Cmd)
+	selectedSub     string
+	subCursor       int
+	showHelp        bool
+	listTab         listTab
+	releases        releasesView
+	releasesLoading bool
+	releasesErr     error
+	hasNewReleases  bool
 }
 
 // New creates a new TUI model.
@@ -90,7 +118,7 @@ func New(client *azure.Client) Model {
 }
 
 func (m Model) Init() tea.Cmd {
-	return m.loadSubscriptions
+	return tea.Batch(m.loadSubscriptions, listenForSigInt())
 }
 
 func (m Model) tickCmd() tea.Cmd {
@@ -101,12 +129,18 @@ func (m Model) tickCmd() tea.Cmd {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case sigIntMsg:
+		return m.handleSigInt()
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 		m.list.height = msg.Height
 		if m.detail != nil {
 			m.detail.maxLines = msg.Height - 14
+		}
+		if m.releaseDetail != nil {
+			m.releaseDetail.maxLines = msg.Height - 14
 		}
 		return m, nil
 
@@ -135,10 +169,83 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.list.cursor = cursor
 			m.list.page = page
 		}
+		var cmds []tea.Cmd
+		if len(m.releases.items) == 0 && !m.releasesLoading {
+			m.releasesLoading = true
+			cmds = append(cmds, m.loadReleases())
+		}
+		if m.detail != nil && m.state == viewDetail {
+			key := m.detail.cluster.Name + "/" + m.detail.cluster.ResourceGroup
+			for _, c := range msg.clusters {
+				if c.Name+"/"+c.ResourceGroup == key {
+					if !m.detail.loadingDetail {
+						m.detail.loadingDetail = true
+					}
+					cmds = append(cmds, m.loadClusterDetail(c))
+					break
+				}
+			}
+		}
+		if len(cmds) > 0 {
+			return m, tea.Batch(cmds...)
+		}
+		return m, nil
+
+	case clusterDetailLoadedMsg:
+		if m.detail != nil {
+			m.detail.loadingDetail = false
+			m.detail.detailErr = ""
+			m.detail.cluster = msg.cluster
+			if m.detail.search.query != "" {
+				m.detail.search.reapply(m.detail.buildLines(m.width))
+				m.detail.search.scrollToMatch(&m.detail.scroll, m.detailScrollViewportLines())
+			}
+		}
+		return m, nil
+
+	case clusterDetailErrMsg:
+		if m.detail != nil {
+			m.detail.loadingDetail = false
+			m.detail.detailErr = msg.err.Error()
+		}
+		return m, nil
+
+	case releasesLoadedMsg:
+		m.releasesLoading = false
+		if msg.err != nil {
+			m.releasesErr = msg.err
+			return m, nil
+		}
+		m.releasesErr = nil
+		cursor := m.releases.cursor
+		m.releases = newReleasesView(msg.items)
+		m.releases.height = m.height
+		if cursor < len(msg.items) {
+			m.releases.cursor = cursor
+		}
+		if m.releaseDetail != nil && m.state == viewReleaseDetail {
+			tag := m.releaseDetail.release.TagName
+			for _, r := range msg.items {
+				if r.TagName == tag {
+					m.releaseDetail.release = r
+					break
+				}
+			}
+			if m.releaseDetail.search.query != "" {
+				m.releaseDetail.search.reapply(m.releaseDetail.buildLines(m.width))
+				m = m.releaseDetailScrollToMatch()
+			}
+		}
+		if len(msg.items) > 0 {
+			seen := readLastSeenRelease()
+			if msg.items[0].TagName != seen {
+				m.hasNewReleases = true
+			}
+		}
 		return m, nil
 
 	case tickMsg:
-		if !m.loading && m.runningOps == 0 && m.state != viewSubscription {
+		if !m.loading && m.runningOps == 0 && m.state != viewSubscription && m.state != viewReleaseDetail {
 			return m, tea.Batch(m.loadSelectedClusters, m.tickCmd())
 		}
 		return m, m.tickCmd()
@@ -240,104 +347,191 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Command input mode
 	if m.state == viewCommand {
-		switch msg.String() {
-		case "esc":
-			m.state = viewList
-			m.commandBuf = ""
-			m.completions = nil
-			m.completionIdx = 0
+		return m.handleCommandKey(msg)
+	}
+
+	if m.state == viewDetail && m.detail != nil && m.detail.search.inputActive {
+		lines := m.detail.buildLines(m.terminalWidth())
+		maxLines := m.clusterDetailMaxLines(lines, m.detail.scroll)
+		return m.handleScrollableSearchInput(msg, func(width int) []string {
+			return m.detail.buildLines(width)
+		}, &m.detail.search, &m.detail.scroll, maxLines, nil)
+	}
+	if m.state == viewReleaseDetail && m.releaseDetail != nil && m.releaseDetail.search.inputActive {
+		return m.handleScrollableSearchInput(msg, func(width int) []string {
+			return m.releaseDetail.buildLines(width)
+		}, &m.releaseDetail.search, &m.releaseDetail.scroll, m.releaseDetailScrollViewportLines(), func(m Model) Model {
+			return m.releaseDetailScrollToMatch()
+		})
+	}
+
+	if keyIsCtrlC(msg) {
+		return m.handleCtrlC(msg)
+	}
+
+	if keyIsSlash(msg) {
+		if m.state == viewDetail && m.detail != nil {
+			m.detail.search.begin(false)
 			return m, nil
-		case "enter":
-			m.completions = nil
-			m.completionIdx = 0
-			return m.executeCommand()
-		case "tab":
-			m.tabComplete()
+		}
+		if m.state == viewReleaseDetail && m.releaseDetail != nil {
+			m.releaseDetail.search.begin(false)
 			return m, nil
-		case "backspace":
-			if len(m.commandBuf) > 0 {
-				m.commandBuf = m.commandBuf[:len(m.commandBuf)-1]
-			}
-			m.completions = nil
-			m.completionIdx = 0
-			if len(m.commandBuf) == 0 {
-				m.state = viewList
-			}
+		}
+		if m.state == viewList && m.listTab == tabClusters {
+			m.state = viewCommand
+			m.commandBuf = "/"
+			m.statusMsg = ""
 			return m, nil
-		case "ctrl+c":
-			return m, tea.Quit
-		default:
-			if len(msg.String()) == 1 {
-				m.commandBuf += msg.String()
-				m.completions = nil
-				m.completionIdx = 0
-			}
+		}
+	}
+	if keyIsQuestion(msg) {
+		if m.state == viewDetail && m.detail != nil {
+			m.detail.search.begin(true)
+			return m, nil
+		}
+		if m.state == viewReleaseDetail && m.releaseDetail != nil {
+			m.releaseDetail.search.begin(true)
 			return m, nil
 		}
 	}
 
 	switch msg.String() {
-	case "ctrl+c", "q":
+	case "q":
+		if m.state == viewReleaseDetail {
+			m.state = viewList
+			m.listTab = tabReleases
+			return m, nil
+		}
 		if m.state == viewDetail {
 			m.state = viewList
 			return m, nil
 		}
 		return m, tea.Quit
 
-	case "/":
+	case "tab":
 		if m.state == viewList {
-			m.state = viewCommand
-			m.commandBuf = "/"
-			m.statusMsg = ""
+			return m.toggleListTab()
+		}
+		return m, nil
+
+	case "n":
+		if m.state == viewDetail && m.detail != nil && m.detail.search.query != "" {
+			m.detail.search.repeat(false)
+			m.detail.search.scrollToMatch(&m.detail.scroll, m.detailScrollViewportLines())
+			return m, nil
+		}
+		if m.state == viewReleaseDetail && m.releaseDetail != nil && m.releaseDetail.search.query != "" {
+			m.releaseDetail.search.repeat(false)
+			m = m.releaseDetailScrollToMatch()
+			return m, nil
+		}
+
+	case "N":
+		if m.state == viewDetail && m.detail != nil && m.detail.search.query != "" {
+			m.detail.search.repeat(true)
+			m.detail.search.scrollToMatch(&m.detail.scroll, m.detailScrollViewportLines())
+			return m, nil
+		}
+		if m.state == viewReleaseDetail && m.releaseDetail != nil && m.releaseDetail.search.query != "" {
+			m.releaseDetail.search.repeat(true)
+			m = m.releaseDetailScrollToMatch()
 			return m, nil
 		}
 
 	case "up", "k":
 		switch m.state {
 		case viewList:
-			m.list.up()
+			if m.listTab == tabReleases {
+				m.releases.up()
+			} else {
+				m.list.up()
+			}
 		case viewDetail:
-			m.detail.up()
+			m = m.clusterDetailScrollStep(-1)
+		case viewReleaseDetail:
+			m = m.releaseDetailScrollStep(-1)
 		}
 
 	case "down", "j":
 		switch m.state {
 		case viewList:
-			m.list.down()
+			if m.listTab == tabReleases {
+				m.releases.down()
+			} else {
+				m.list.down()
+			}
 		case viewDetail:
-			m.detail.down()
+			m = m.clusterDetailScrollStep(1)
+		case viewReleaseDetail:
+			m = m.releaseDetailScrollStep(1)
 		}
 
 	case "enter":
-		if m.state == viewList {
+		if m.state == viewList && m.listTab == tabReleases {
+			if selected := m.releases.selected(); selected != nil {
+				rd := newReleaseDetailView(*selected)
+				rd.maxLines = m.height - 14
+				m.releaseDetail = &rd
+				m.state = viewReleaseDetail
+				m.showHelp = false
+			}
+		}
+		if m.state == viewList && m.listTab == tabClusters {
 			if selected := m.list.selected(); selected != nil {
 				d := newDetailView(*selected)
+				d.loadingDetail = true
 				m.detail = &d
 				m.detail.maxLines = m.height - 2
 				m.state = viewDetail
 				m.showHelp = false
+				return m, m.loadClusterDetail(*selected)
 			}
 		}
 
 	case "esc", "backspace":
+		if m.vimSearchEngaged() {
+			return m.clearVimSearch()
+		}
 		if m.state == viewDetail {
 			m.state = viewList
+			return m, nil
+		}
+		if m.state == viewReleaseDetail {
+			m.state = viewList
+			m.listTab = tabReleases
+			return m, nil
 		}
 
 	case "r":
 		if m.state == viewList {
+			if m.listTab == tabReleases {
+				m.releasesLoading = true
+				m.releasesErr = nil
+				return m, m.loadReleases()
+			}
 			m.loading = true
 			m.statusMsg = ""
 			return m, m.loadSelectedClusters
 		}
+		if m.state == viewDetail && m.detail != nil {
+			m.detail.loadingDetail = true
+			m.detail.detailErr = ""
+			return m, m.loadClusterDetail(m.detail.cluster)
+		}
+		if m.state == viewReleaseDetail {
+			m.releasesLoading = true
+			m.releasesErr = nil
+			return m, m.loadReleases()
+		}
 
 	case "p":
-		if m.state == viewList {
+		if m.state == viewList && m.listTab == tabClusters {
 			m.list.nextPage()
 		}
 
 	case "P":
-		if m.state == viewList {
+		if m.state == viewList && m.listTab == tabClusters {
 			m.list.prevPage()
 		}
 	}
@@ -579,8 +773,8 @@ func (m Model) runParallel(actionLabel string, clusters []azure.Cluster, fn func
 	return func() tea.Msg {
 		ctx := context.Background()
 		type result struct {
-			label   string
-			err     error
+			label string
+			err   error
 		}
 		resCh := make(chan result, len(clusters))
 
@@ -764,10 +958,16 @@ func (m Model) renderHeader() string {
 	return b.String()
 }
 
+func (m Model) loadingStatusText() string {
+	if len(m.subscriptions) == 0 {
+		return "  Loading subscriptions...  (authenticating with Azure)"
+	}
+	return "  Loading AKS clusters...  (authenticating with Azure)"
+}
+
 func (m Model) View() string {
 	if m.loading && m.state != viewSubscription {
-		return renderLogo() + "\n\n" +
-			statusStyle.Render("  Loading AKS clusters...  (authenticating with Azure)")
+		return renderLogo() + "\n\n" + statusStyle.Render(m.loadingStatusText())
 	}
 
 	if m.err != nil {
@@ -781,23 +981,46 @@ func (m Model) View() string {
 	var view string
 	switch m.state {
 	case viewDetail:
-		headerLines := countVisualLines(header, m.width)
-		m.detail.maxLines = m.height - headerLines
-		if m.detail.maxLines < 1 {
-			m.detail.maxLines = 1
+		w := m.terminalWidth()
+		lines := m.detail.buildLines(w)
+		budget := m.detailContentBudget(header)
+		m.detail.clampScrollWithBudget(w, lines, budget, &m.detail.search)
+		maxLines := pickMaxLogicalLines(lines, m.detail.scroll, w, budget)
+		body := header + m.detail.renderWithMaxLines(w, maxLines)
+		if p := m.detail.search.prompt(); p != "" {
+			body += "\n" + p
+		} else if s := searchStatusLine(&m.detail.search); s != "" {
+			body += "\n" + s
 		}
-		return fitToHeight(header+m.detail.render(m.width), m.width, m.height)
+		return body
+	case viewReleaseDetail:
+		if m.releaseDetail == nil {
+			return fitToHeight(header+statusStyle.Render("  No release selected"), m.width, m.height)
+		}
+		w := m.terminalWidth()
+		meta := m.releaseDetail.metaBlock(w)
+		scrollLines := m.releaseDetail.scrollableLines(w)
+		budget := m.releaseDetailScrollBudget(header)
+		m.releaseDetail.clampScrollWithBudget(w, scrollLines, budget, &m.releaseDetail.search)
+		maxLines := pickMaxLogicalLines(scrollLines, m.releaseDetail.scroll, w, budget)
+		body := header + meta + "\n" + m.releaseDetail.renderScrollableWithMaxLines(w, maxLines)
+		if p := m.releaseDetail.search.prompt(); p != "" {
+			body += "\n" + p
+		} else if s := searchStatusLine(&m.releaseDetail.search); s != "" {
+			body += "\n" + s
+		}
+		return body
 	case viewSubscription:
 		return renderLogo() + "\n\n" + m.renderSubscriptionView()
 	case viewCommand:
-		view = header + m.list.renderBody(m.width)
+		view = header + m.renderListTabs() + m.renderListBody()
 		view += "\n" + commandStyle.Render(m.commandBuf+"█")
-		view += "  " + helpStyle.Render("tab: complete | enter: execute | esc: cancel")
+		view += "  " + helpStyle.Render("tab: complete | enter: execute | esc/ctrl+c: cancel | paste: supported")
 	case viewConfirm:
-		view = header + m.list.renderBody(m.width)
+		view = header + m.renderListTabs() + m.renderListBody()
 		view += "\n" + stoppedStyle.Render(m.confirmMsg)
 	default:
-		view = header + m.list.renderBody(m.width)
+		view = header + m.renderListTabs() + m.renderListBody()
 	}
 
 	if m.statusMsg != "" {
@@ -859,6 +1082,157 @@ func (m Model) View() string {
 	return fitToHeight(view, m.width, m.height)
 }
 
+func (m Model) handleScrollableSearchInput(
+	msg tea.KeyMsg,
+	buildLines func(int) []string,
+	search *vimSearcher,
+	scroll *int,
+	maxLines int,
+	onCommit func(Model) Model,
+) (tea.Model, tea.Cmd) {
+	if keyIsCtrlC(msg) || msg.String() == "esc" {
+		search.cancelInput()
+		return m, nil
+	}
+	if keyIsSlash(msg) {
+		search.begin(false)
+		return m, nil
+	}
+	if keyIsQuestion(msg) {
+		search.begin(true)
+		return m, nil
+	}
+	if keyIsEnter(msg) {
+		search.inputActive = false
+		lines := buildLines(m.width)
+		search.commit(lines)
+		if onCommit != nil {
+			return onCommit(m), nil
+		}
+		search.scrollToMatch(scroll, maxLines)
+		return m, nil
+	}
+	search.handleInput(msg)
+	return m, nil
+}
+
+func (m *Model) handleCommandKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if keyIsCtrlC(msg) {
+		return m.cancelCommandMode()
+	}
+	switch msg.String() {
+	case "esc":
+		m.state = viewList
+		m.commandBuf = ""
+		m.completions = nil
+		m.completionIdx = 0
+		return m, nil
+	case "enter":
+		m.completions = nil
+		m.completionIdx = 0
+		return m.executeCommand()
+	case "tab":
+		m.tabComplete()
+		return m, nil
+	case "backspace":
+		if len(m.commandBuf) > 0 {
+			runes := []rune(m.commandBuf)
+			m.commandBuf = string(runes[:len(runes)-1])
+		}
+		m.completions = nil
+		m.completionIdx = 0
+		if len(m.commandBuf) == 0 {
+			m.state = viewList
+		}
+		return m, nil
+	default:
+		if text, ok := keyMsgInsertText(msg); ok {
+			m.commandBuf += text
+			m.completions = nil
+			m.completionIdx = 0
+		}
+		return m, nil
+	}
+}
+
+func (m Model) renderListTabs() string {
+	var b strings.Builder
+	b.WriteString(" ")
+	if m.listTab == tabClusters {
+		b.WriteString(selectedItemStyle.Render("[Clusters]"))
+	} else {
+		b.WriteString(itemStyle.Render(" Clusters "))
+	}
+	b.WriteString(statusStyle.Render(" │ "))
+	rel := releasesTabLabel(m.hasNewReleases)
+	if m.listTab == tabReleases {
+		b.WriteString(selectedItemStyle.Render("[" + rel + "]"))
+	} else {
+		b.WriteString(itemStyle.Render(" " + rel + " "))
+	}
+	b.WriteString("\n")
+	b.WriteString(statusStyle.Render(strings.Repeat("─", min(m.width, 120))))
+	b.WriteString("\n")
+	return b.String()
+}
+
+func releasesTabLabel(hasNew bool) string {
+	if hasNew {
+		return "Releases " + runningStyle.Render("●") + " New"
+	}
+	return "Releases"
+}
+
+func (m Model) renderListBody() string {
+	if m.listTab == tabReleases {
+		if m.releasesLoading && len(m.releases.items) == 0 {
+			return statusStyle.Render("  Loading AKS releases from GitHub...") + "\n"
+		}
+		if m.releasesErr != nil {
+			return stoppedStyle.Render("  "+m.releasesErr.Error()) + "\n" + helpStyle.Render("r: retry | tab: clusters | q: quit")
+		}
+		return m.releases.render(m.width)
+	}
+	return m.list.renderBody(m.width)
+}
+
+func (m Model) toggleListTab() (tea.Model, tea.Cmd) {
+	if m.listTab == tabClusters {
+		m.listTab = tabReleases
+		if len(m.releases.items) > 0 {
+			_ = writeLastSeenRelease(m.releases.items[0].TagName)
+			m.hasNewReleases = false
+		}
+		if len(m.releases.items) == 0 && !m.releasesLoading {
+			m.releasesLoading = true
+			return m, m.loadReleases()
+		}
+	} else {
+		m.listTab = tabClusters
+	}
+	return m, nil
+}
+
+func (m Model) loadClusterDetail(c azure.Cluster) tea.Cmd {
+	return func() tea.Msg {
+		ctx := context.Background()
+		sub := azure.Subscription{ID: c.SubscriptionID, Name: c.SubscriptionName}
+		cluster, err := m.client.GetCluster(ctx, sub, c.ResourceGroup, c.Name)
+		if err != nil {
+			return clusterDetailErrMsg{err: err}
+		}
+		return clusterDetailLoadedMsg{cluster: cluster}
+	}
+}
+
+func (m Model) loadReleases() tea.Cmd {
+	return func() tea.Msg {
+		ctx := context.Background()
+		items, err := releases.FetchCalendarReleases(ctx)
+		return releasesLoadedMsg{items: items, err: err}
+	}
+}
+
 func (m Model) loadSubscriptions() tea.Msg {
 	ctx := context.Background()
 
@@ -881,6 +1255,9 @@ func (m Model) loadSelectedClusters() tea.Msg {
 			targetSubs = append(targetSubs, sub)
 			break
 		}
+	}
+	if len(targetSubs) == 0 {
+		return errMsg{err: fmt.Errorf("no subscription selected")}
 	}
 
 	clusters, err := m.client.ListClusters(ctx, targetSubs)
